@@ -424,4 +424,6 @@ class CornerDetectionTool(ForensicsTool):
             }
             message = f"Harris detected {len(harris_corners)} corners."
 
-        return ToolResult(image=output_image, message=message, details=details)
+        return ToolResult(
+            image=output_image, message=message, details=details
+        )
