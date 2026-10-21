@@ -17,6 +17,9 @@ from .skimage_filters import SkimageFiltersTool
 from .template_matching import NormalizedCrossCorrTool, TemplateMatchingTool
 from .hog_feature import HOGFeatureTool
 from .hog_detection import HOGPersonDetectionTool
+from .corner_detection import CornerDetectionTool
+from .descriptor_matching import DescriptorExtractorTool, DescriptorMatchingTool
+from .closest_image_lookup import ClosestImageLookupTool
 
 
 def build_tool_registry() -> ToolRegistry:
@@ -43,9 +46,13 @@ def build_tool_registry() -> ToolRegistry:
             TemplateMatchingTool(),
             HOGFeatureTool(),
             HOGPersonDetectionTool(),
+            # Set 5: Descriptors & Matching
+            CornerDetectionTool(),
+            DescriptorExtractorTool(),
+            DescriptorMatchingTool(),
+            ClosestImageLookupTool(),
         ]
     )
 
 
 __all__ = ["ToolRegistry", "build_tool_registry"]
-
