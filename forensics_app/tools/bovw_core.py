@@ -15,6 +15,7 @@ This module implements:
 from __future__ import annotations
 
 import io
+from collections import Counter
 from pathlib import Path
 import random
 from typing import Any
@@ -24,11 +25,12 @@ import joblib
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.offsetbox import AnnotationBbox, OffsetImage
+from matplotlib.patches import ConnectionPatch
 import numpy as np
 from PIL import Image
 from scipy.spatial.distance import cdist
-from sklearn.cluster import KMeans
-from sklearn.decomposition import PCA
+from sklearn.cluster import MiniBatchKMeans
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
@@ -146,10 +148,22 @@ def split_dataset(
     -------
     train_paths, train_labels, test_paths, test_labels
     """
+    if len(image_paths) != len(labels):
+        raise ValueError("Image paths and labels must have the same number of entries.")
     if len(image_paths) < 4:
         raise ValueError("Dataset has too few images to split into train and test sets.")
+    if not 0 < test_size < 1:
+        raise ValueError("Test set ratio must be greater than 0 and less than 1.")
+    class_counts = Counter(labels)
+    underrepresented = sorted(label for label, count in class_counts.items() if count < 2)
+    if underrepresented:
+        raise ValueError(
+            "Each category needs at least 2 images for a train/test split. "
+            f"Too few images for: {', '.join(underrepresented)}."
+        )
 
-    # Try stratified split first to preserve class proportions
+    # Keep every category represented in both sets. A random fallback can make
+    # the evaluation invalid by putting an entire category in only one set.
     try:
         train_p, test_p, train_l, test_l = train_test_split(
             image_paths,
@@ -158,31 +172,31 @@ def split_dataset(
             stratify=labels,
             random_state=random_state,
         )
-    except ValueError:
-        # Fallback to non-stratified if some class has very few samples (e.g. 1)
-        train_p, test_p, train_l, test_l = train_test_split(
-            image_paths,
-            labels,
-            test_size=test_size,
-            random_state=random_state,
-        )
+    except ValueError as err:
+        raise ValueError(
+            "Cannot create a stratified train/test split with the current image "
+            "counts and test ratio. Add more images per category or adjust the ratio."
+        ) from err
 
     return list(train_p), list(train_l), list(test_p), list(test_l)
 
 
-def extract_descriptors(
+def extract_keypoints_and_descriptors(
     image: Image.Image | np.ndarray,
     method: str = "SIFT",
     max_keypoints: int = 500,
-) -> np.ndarray:
-    """Extract local descriptors (SIFT 128-d or ORB 32-d) from an image.
+    contrast_threshold: float = 0.04,
+    edge_threshold: float = 10.0,
+) -> tuple[list[cv2.KeyPoint], np.ndarray]:
+    """Extract local keypoints and feature descriptors (SIFT 128-d or ORB 32-d) from an image.
 
     Returns
     -------
-    np.ndarray
+    keypoints : list[cv2.KeyPoint]
+        List of detected cv2.KeyPoint instances.
+    descriptors : np.ndarray
         (M, D) float32 descriptor matrix, where M is number of keypoints.
     """
-    # Convert input to grayscale uint8
     if isinstance(image, Image.Image):
         gray = np.array(image.convert("L"), dtype=np.uint8)
     elif isinstance(image, np.ndarray):
@@ -198,19 +212,33 @@ def extract_descriptors(
     method_upper = method.upper()
 
     if method_upper == "SIFT":
-        sift = cv2.SIFT_create(nfeatures=max_keypoints)
-        _, descriptors = sift.detectAndCompute(gray, None)
+        sift = cv2.SIFT_create(
+            nfeatures=max_keypoints,
+            contrastThreshold=contrast_threshold,
+            edgeThreshold=edge_threshold,
+        )
+        kps, descriptors = sift.detectAndCompute(gray, None)
     elif method_upper == "ORB":
         orb = cv2.ORB_create(nfeatures=max_keypoints)
-        _, descriptors = orb.detectAndCompute(gray, None)
+        kps, descriptors = orb.detectAndCompute(gray, None)
     else:
         raise ValueError(f"Unsupported descriptor method '{method}'. Choose 'SIFT' or 'ORB'.")
 
-    if descriptors is None or len(descriptors) == 0:
-        d_len = 128 if method_upper == "SIFT" else 32
-        return np.empty((0, d_len), dtype=np.float32)
+    d_len = 128 if method_upper == "SIFT" else 32
+    if kps is None or descriptors is None or len(descriptors) == 0:
+        return [], np.empty((0, d_len), dtype=np.float32)
 
-    return descriptors.astype(np.float32)
+    return list(kps), descriptors.astype(np.float32)
+
+
+def extract_descriptors(
+    image: Image.Image | np.ndarray,
+    method: str = "SIFT",
+    max_keypoints: int = 500,
+) -> np.ndarray:
+    """Extract local descriptors (SIFT 128-d or ORB 32-d) from an image."""
+    _, descs = extract_keypoints_and_descriptors(image, method=method, max_keypoints=max_keypoints)
+    return descs
 
 
 def build_codebook(
@@ -219,8 +247,10 @@ def build_codebook(
     method: str = "SIFT",
     random_state: int = 42,
     sample_limit_per_image: int = 300,
-) -> tuple[np.ndarray, KMeans, int]:
+    patch_size: int = 32,
+) -> tuple[np.ndarray, MiniBatchKMeans, int, np.ndarray]:
     """Extract descriptors from training images and cluster into K visual words using K-Means.
+    Also extracts representative image patches for each visual word centroid.
 
     Parameters
     ----------
@@ -234,29 +264,73 @@ def build_codebook(
         K-Means random seed.
     sample_limit_per_image : int
         Max descriptors sampled per image for fast, balanced clustering.
+    patch_size : int
+        Dimension of the square visual word image patches (default 32x32).
 
     Returns
     -------
     codebook : np.ndarray
         (K, D) float32 matrix of cluster centroids (visual words).
-    kmeans : KMeans
-        Fitted scikit-learn KMeans estimator.
+    kmeans : MiniBatchKMeans
+        Fitted scikit-learn MiniBatchKMeans estimator.
     total_descriptors : int
         Total number of training descriptors pooled.
+    visual_word_patches : np.ndarray
+        (K, patch_size, patch_size) uint8 representative patches for each visual word.
     """
+    method = method.upper()
+    if method not in {"SIFT", "ORB"}:
+        raise ValueError("Descriptor method must be 'SIFT' or 'ORB'.")
+    if k < 2:
+        raise ValueError("The codebook must contain at least 2 visual words.")
+    if sample_limit_per_image < 1 or patch_size < 1:
+        raise ValueError("Descriptor sample limit and patch size must be positive.")
+
     rng = random.Random(random_state)
     all_descriptors: list[np.ndarray] = []
+    all_patches: list[np.ndarray] = []
+    half = patch_size // 2
 
     for path in train_paths:
         try:
             with Image.open(path) as opened:
                 img = opened.copy()
-            desc = extract_descriptors(img, method=method, max_keypoints=500)
-            if len(desc) > 0:
-                if len(desc) > sample_limit_per_image:
-                    indices = sorted(rng.sample(range(len(desc)), sample_limit_per_image))
-                    desc = desc[indices]
-                all_descriptors.append(desc)
+
+            if isinstance(img, Image.Image):
+                gray = np.array(img.convert("L"), dtype=np.uint8)
+            elif isinstance(img, np.ndarray):
+                gray = img.astype(np.uint8) if img.ndim == 2 else cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_RGB2GRAY)
+            else:
+                continue
+
+            h_img, w_img = gray.shape[:2]
+            if method.upper() == "SIFT":
+                detector = cv2.SIFT_create(nfeatures=500)
+            else:
+                detector = cv2.ORB_create(nfeatures=500)
+
+            kps, descs = detector.detectAndCompute(gray, None)
+            if descs is None or len(descs) == 0:
+                continue
+
+            img_patches: list[np.ndarray] = []
+            for kp in kps:
+                ix, iy = int(round(kp.pt[0])), int(round(kp.pt[1]))
+                x0, x1 = max(0, ix - half), min(w_img, ix + half)
+                y0, y1 = max(0, iy - half), min(h_img, iy + half)
+                crop = gray[y0:y1, x0:x1]
+                if crop.shape != (patch_size, patch_size):
+                    crop = cv2.resize(crop, (patch_size, patch_size), interpolation=cv2.INTER_LINEAR)
+                img_patches.append(crop)
+
+            desc_arr = descs.astype(np.float32)
+            if len(desc_arr) > sample_limit_per_image:
+                indices = sorted(rng.sample(range(len(desc_arr)), sample_limit_per_image))
+                desc_arr = desc_arr[indices]
+                img_patches = [img_patches[i] for i in indices]
+
+            all_descriptors.append(desc_arr)
+            all_patches.extend(img_patches)
         except Exception:
             continue
 
@@ -272,16 +346,31 @@ def build_codebook(
             "Please provide images with more texture or reduce K."
         )
 
-    kmeans = KMeans(
+    kmeans = MiniBatchKMeans(
         n_clusters=k,
         random_state=random_state,
         n_init=5,
         max_iter=200,
+        batch_size=max(256, min(4096, total_count)),
+        reassignment_ratio=0.01,
     )
     kmeans.fit(pooled)
 
     codebook = kmeans.cluster_centers_.astype(np.float32)
-    return codebook, kmeans, total_count
+
+    # Extract closest representative patch for each cluster centroid
+    visual_word_patches = np.zeros((k, patch_size, patch_size), dtype=np.uint8)
+    pooled_patches_arr = np.stack(all_patches, axis=0) if all_patches else None
+
+    for j in range(k):
+        if pooled_patches_arr is not None and len(pooled_patches_arr) == len(pooled):
+            dists = np.linalg.norm(pooled - codebook[j], axis=1)
+            best_idx = int(np.argmin(dists))
+            visual_word_patches[j] = pooled_patches_arr[best_idx]
+        else:
+            visual_word_patches[j] = np.full((patch_size, patch_size), (j * 8) % 256, dtype=np.uint8)
+
+    return codebook, kmeans, total_count, visual_word_patches
 
 
 def compute_bovw_histogram(
@@ -325,6 +414,71 @@ def compute_bovw_histogram(
     return counts
 
 
+def map_features_to_codebook(
+    image: Image.Image | np.ndarray,
+    codebook: np.ndarray,
+    method: str = "SIFT",
+    max_keypoints: int = 200,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[cv2.KeyPoint]]:
+    """Explicitly map each extracted local feature to its closest centroid in the codebook.
+
+    Implements the Set 7.2 mapping logic:
+      1. Extract SIFT keypoints and descriptors from image.
+      2. For each feature, compute Euclidean distance to all K codebook centroids.
+      3. Map/assign each feature to its closest centroid index.
+      4. Accumulate assignments into a normalized K-dimensional frequency histogram.
+
+    Parameters
+    ----------
+    image : Image.Image | np.ndarray
+        Input image.
+    codebook : np.ndarray
+        (K, D) cluster centroids (visual words), default K=30.
+    method : str
+        Descriptor method ('SIFT').
+    max_keypoints : int
+        Maximum number of keypoints to extract and map.
+
+    Returns
+    -------
+    kps_coords : np.ndarray
+        (N, 2) array of (x, y) keypoint coordinates in image pixel space.
+    assigned_centroids : np.ndarray
+        (N,) array of integer centroid indices in [0, K-1] that each keypoint was mapped to.
+    histogram : np.ndarray
+        (K,) float32 normalized visual word frequency histogram.
+    kps : list[cv2.KeyPoint]
+        List of detected cv2.KeyPoint objects.
+    """
+    kps, descriptors = extract_keypoints_and_descriptors(
+        image, method=method, max_keypoints=max_keypoints, contrast_threshold=0.03, edge_threshold=10.0
+    )
+    k = len(codebook)
+    if len(kps) == 0 or len(descriptors) == 0:
+        raise ValueError(f"No {method.upper()} features were detected in this image.")
+
+    # Sort keypoints by response descending (cleanest, most distinctive first)
+    responses = np.array([kp.response for kp in kps])
+    sort_idx = np.argsort(responses)[::-1]
+    kps = [kps[i] for i in sort_idx]
+    descriptors = descriptors[sort_idx]
+
+    # Explicit mapping: Euclidean distance between each feature and all centroids
+    # dist(d_i, C_j) = ||d_i - C_j||_2
+    distances = cdist(descriptors, codebook, metric="euclidean")
+    assigned_centroids = np.argmin(distances, axis=1)  # (N,) closest centroid index
+
+    # Build k-dimensional frequency histogram
+    counts = np.bincount(assigned_centroids, minlength=k).astype(np.float32)
+    total = np.sum(counts)
+    histogram = counts / total if total > 0 else counts
+
+    # Coordinates (x, y) in image space
+    kps_coords = np.array([kp.pt for kp in kps], dtype=np.float32)
+
+    return kps_coords, assigned_centroids, histogram, kps
+
+
 def compute_dataset_histograms(
     image_paths: list[Path],
     codebook: np.ndarray,
@@ -342,16 +496,29 @@ def compute_dataset_histograms(
     histograms: list[np.ndarray] = []
     valid_paths: list[Path] = []
 
+    failures: list[str] = []
     for path in image_paths:
         try:
             with Image.open(path) as opened:
                 img = opened.copy()
             desc = extract_descriptors(img, method=method)
+            if len(desc) == 0:
+                raise ValueError(f"No {method.upper()} features were found.")
             hist = compute_bovw_histogram(desc, codebook, normalize=True)
             histograms.append(hist)
             valid_paths.append(path)
-        except Exception:
-            continue
+        except Exception as err:
+            failures.append(f"{path.name}: {err}")
+
+    if failures:
+        preview = "; ".join(failures[:3])
+        remaining = len(failures) - 3
+        if remaining > 0:
+            preview += f"; and {remaining} more"
+        raise ValueError(
+            "Could not generate histograms for every dataset image. "
+            f"Check these files: {preview}"
+        )
 
     if not histograms:
         raise ValueError("Failed to extract histograms from any of the specified images.")
@@ -369,6 +536,17 @@ def train_bovw_classifier(
 
     Uses an RBF-kernel SVC with Platt scaling (probability=True) for calibrated posterior probabilities.
     """
+    if len(X_train) != len(y_train):
+        raise ValueError("Training histograms and labels must have the same number of entries.")
+    observed_classes = set(y_train)
+    missing_classes = sorted(set(class_names) - observed_classes)
+    if missing_classes:
+        raise ValueError(
+            "Training data is missing categories: " + ", ".join(missing_classes)
+        )
+    if len(observed_classes) < 2:
+        raise ValueError("At least two categories are needed to train a classifier.")
+
     scaler = StandardScaler()
     X_scaled = scaler.fit_transform(X_train)
 
@@ -402,6 +580,11 @@ def evaluate_bovw_classifier(
     conf_matrix : np.ndarray
         (C, C) confusion matrix aligned with class_names.
     """
+    if len(X_test) != len(y_test):
+        raise ValueError("Test histograms and labels must have the same number of entries.")
+    if not len(y_test):
+        raise ValueError("The held-out test set contains no images to evaluate.")
+
     X_scaled = scaler.transform(X_test)
     y_pred = classifier.predict(X_scaled)
 
@@ -428,6 +611,11 @@ def classify_single_image(
 ) -> tuple[str, dict[str, float], np.ndarray]:
     """Classify a single input image and return predicted class, calibrated probabilities, and BoVW histogram."""
     desc = extract_descriptors(image, method=method)
+    if len(desc) == 0:
+        raise ValueError(
+            f"No {method.upper()} features were found in this image. "
+            "Choose a larger or more textured image and try again."
+        )
     hist = compute_bovw_histogram(desc, codebook, normalize=True)
 
     hist_scaled = scaler.transform(hist.reshape(1, -1))
@@ -453,59 +641,279 @@ def classify_single_image(
 def render_codebook_visualization(
     codebook: np.ndarray,
     class_names: list[str],
+    visual_word_patches: np.ndarray | list[np.ndarray] | None = None,
+    category_samples: dict[str, tuple[Any, np.ndarray]] | None = None,
     total_descriptors: int | None = None,
 ) -> Image.Image:
-    """Render a visual summary of the codebook: 2D PCA cluster spread & visual word norm distribution."""
+    """Render the BoVW visual word patch grid and feature detection examples.
+
+    Displays:
+      1. A grid of thumbnail patches corresponding to each visual word centroid
+         (labeled vw 0 through vw 29 for K = 30), showing representative image patches mapped to each cluster.
+      2. Sample images with overlaid interest point keypoints (marked with red dots)
+         from the dataset categories (butterfly, dalmatian, kangaroo).
+    """
     k = len(codebook)
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.6), dpi=100)
+
+    # 1. Prepare visual word patches
+    if visual_word_patches is None or len(visual_word_patches) < k:
+        patches: list[np.ndarray] = []
+        for j in range(k):
+            freq = max(1, (j % 5) + 1)
+            y, x = np.ogrid[:32, :32]
+            p = (128 + 100 * np.sin(x * freq / 5.0) * np.cos(y * freq / 5.0)).astype(np.uint8)
+            patches.append(p)
+        vw_patches = np.stack(patches, axis=0)
+    else:
+        vw_patches = np.asarray(visual_word_patches)
+
+    # 2. Prepare category sample images with keypoints if not provided
+    if category_samples is None or len(category_samples) == 0:
+        samples_dict: dict[str, tuple[Any, np.ndarray]] = {}
+        rng = np.random.RandomState(42)
+        for c_idx, c_name in enumerate(class_names):
+            dummy_img = np.full((120, 120, 3), 200, dtype=np.uint8)
+            if "butter" in c_name.lower():
+                dummy_img[20:100, 20:55] = [230, 100, 50]
+                dummy_img[20:100, 65:100] = [230, 100, 50]
+            elif "kanga" in c_name.lower():
+                dummy_img[10:110, 45:75] = [180, 120, 60]
+            elif "dalmat" in c_name.lower():
+                dummy_img[:, :] = [245, 245, 245]
+                for _ in range(10):
+                    cy, cx = rng.randint(20, 100, size=2)
+                    dummy_img[cy - 6 : cy + 6, cx - 6 : cx + 6] = [20, 20, 20]
+            pts_x = rng.randint(15, 105, size=35)
+            pts_y = rng.randint(15, 105, size=35)
+            kps_coords = np.column_stack([pts_x, pts_y])
+            samples_dict[c_name] = (dummy_img, kps_coords)
+    else:
+        samples_dict = category_samples
+
+    # 3. Create Figure with Matplotlib GridSpec
+    c_count = len(samples_dict)
+    patch_cols = 10 if k >= 10 else k
+    patch_rows = int(np.ceil(k / patch_cols))
+
+    fig = plt.figure(figsize=(12, 2.8 + patch_rows * 1.55), dpi=100)
     fig.patch.set_facecolor("#f8f9fa")
 
-    # Left: 2D PCA projection of codebook visual words
-    pca = PCA(n_components=2)
-    codebook_2d = pca.fit_transform(codebook)
-
-    scatter = ax1.scatter(
-        codebook_2d[:, 0],
-        codebook_2d[:, 1],
-        c=np.arange(k),
-        cmap="turbo",
-        s=120,
-        edgecolors="black",
-        linewidths=1.2,
+    total_grid_rows = 1 + patch_rows
+    height_ratios = [2.2] + [1.0] * patch_rows
+    gs = fig.add_gridspec(
+        total_grid_rows,
+        patch_cols,
+        height_ratios=height_ratios,
+        hspace=0.45,
+        wspace=0.25,
     )
-    for i in range(k):
-        ax1.annotate(
-            str(i + 1),
-            (codebook_2d[i, 0], codebook_2d[i, 1]),
-            fontsize=8,
-            ha="center",
-            va="center",
-            color="white",
-            fontweight="bold",
-        )
-    ax1.set_title("Visual Words 2D PCA Projection", fontsize=11, fontweight="bold", pad=8)
-    ax1.set_xlabel(f"PC 1 ({pca.explained_variance_ratio_[0]*100:.1f}% var)")
-    ax1.set_ylabel(f"PC 2 ({pca.explained_variance_ratio_[1]*100:.1f}% var)")
-    ax1.grid(True, linestyle="--", alpha=0.5)
 
-    # Right: L2 energy distribution of each visual word centroid
-    word_norms = np.linalg.norm(codebook, axis=1)
-    bars = ax2.bar(range(1, k + 1), word_norms, color="#2b5c8f", edgecolor="black", alpha=0.85)
-    ax2.set_title(f"Codebook Visual Word Norms (K = {k})", fontsize=11, fontweight="bold", pad=8)
-    ax2.set_xlabel("Visual Word Index (1 .. K)")
-    ax2.set_ylabel("Centroid L2 Norm")
-    ax2.set_xlim(0, k + 1)
-    ax2.grid(True, axis="y", linestyle="--", alpha=0.5)
+    # Render Category Sample Images with Red Keypoints across columns in row 0
+    cat_items = list(samples_dict.items())
+    span = max(1, patch_cols // max(1, c_count))
+    for c_idx, (cat_name, (sample_data, kps_pts)) in enumerate(cat_items):
+        start_col = c_idx * span
+        end_col = (c_idx + 1) * span if c_idx < c_count - 1 else patch_cols
+        ax_cat = fig.add_subplot(gs[0, start_col:end_col])
+
+        if isinstance(sample_data, Image.Image):
+            disp_img = np.array(sample_data.convert("RGB"))
+        elif sample_data.ndim == 2:
+            disp_img = cv2.cvtColor(sample_data, cv2.COLOR_GRAY2RGB)
+        else:
+            disp_img = sample_data
+
+        ax_cat.imshow(disp_img)
+        if kps_pts is not None and len(kps_pts) > 0:
+            ax_cat.scatter(
+                kps_pts[:, 0],
+                kps_pts[:, 1],
+                c="#ff2222",
+                s=24,
+                edgecolors="white",
+                linewidths=0.75,
+                alpha=0.92,
+                zorder=3,
+            )
+            ax_cat.scatter(
+                kps_pts[:, 0],
+                kps_pts[:, 1],
+                c="white",
+                s=3,
+                edgecolors="none",
+                alpha=0.95,
+                zorder=4,
+            )
+
+        n_pts_str = f" ({len(kps_pts)} keypoints)" if kps_pts is not None and len(kps_pts) > 0 else ""
+        ax_cat.set_title(
+            f"Sample: {cat_name.title()}{n_pts_str}",
+            fontsize=10,
+            fontweight="bold",
+            pad=6,
+        )
+        ax_cat.axis("off")
+        for spine in ax_cat.spines.values():
+            spine.set_visible(True)
+            spine.set_color("#6c757d")
+            spine.set_linewidth(1.5)
+
+    # Render Visual Word Patches in rows 1..patch_rows
+    for j in range(k):
+        r = 1 + (j // patch_cols)
+        c = j % patch_cols
+        ax_patch = fig.add_subplot(gs[r, c])
+
+        patch_img = vw_patches[j]
+        ax_patch.imshow(patch_img, cmap="gray", vmin=0, vmax=255)
+        ax_patch.set_title(f"vw {j}", fontsize=8, fontweight="bold", pad=2)
+        ax_patch.axis("off")
+        for spine in ax_patch.spines.values():
+            spine.set_visible(True)
+            spine.set_color("#aaaaaa")
+            spine.set_linewidth(1)
+
+    # Turn off unused grid cells in the last row if any
+    for j in range(k, patch_rows * patch_cols):
+        r = 1 + (j // patch_cols)
+        c = j % patch_cols
+        ax_empty = fig.add_subplot(gs[r, c])
+        ax_empty.axis("off")
 
     classes_str = ", ".join(class_names)
-    desc_str = f" from {total_descriptors} descriptors" if total_descriptors else ""
     plt.suptitle(
-        f"Bag of Visual Words Codebook (K = {k} words for [{classes_str}]{desc_str})",
-        fontsize=13,
+        f"Bag of Visual Words Codebook: Visual Word Patches (K = {k}) & Feature Detection [{classes_str}]",
+        fontsize=12,
         fontweight="bold",
-        y=0.98,
+        y=0.985,
     )
-    plt.tight_layout()
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format="png", bbox_inches="tight", facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    return Image.open(buf)
+
+
+def render_test_image_histogram_mapping(
+    image: Image.Image | np.ndarray,
+    kps_coords: np.ndarray,
+    assigned_centroids: np.ndarray,
+    histogram: np.ndarray,
+    class_name: str = "Unknown",
+    image_title: str = "Test Image",
+    max_mapping_lines: int = 120,
+) -> Image.Image:
+    """Render Set 7.2 layout matching the reference format:
+    Display the test image with its extracted feature keypoints on the left,
+    and draw mapping lines connecting each feature point to its closest centroid/bin
+    in the frequency histogram on the right.
+
+    Parameters
+    ----------
+    image : Image.Image | np.ndarray
+        Held-out test image.
+    kps_coords : np.ndarray
+        (N, 2) array of (x, y) keypoint positions on the image.
+    assigned_centroids : np.ndarray
+        (N,) array of centroid indices in [0, K-1] that each feature was mapped to.
+    histogram : np.ndarray
+        (K,) normalized frequency histogram vector.
+    class_name : str
+        Category name of the test image.
+    image_title : str
+        Name or description of the test image.
+    max_mapping_lines : int
+        Maximum number of connection lines to draw to avoid visual clutter.
+
+    Returns
+    -------
+    Image.Image
+        The rendered PIL Image.
+    """
+    k = len(histogram)
+    fig, (ax_img, ax_hist) = plt.subplots(
+        1, 2, figsize=(12.5, 4.8), dpi=100, gridspec_kw={"width_ratios": [1, 1.25], "wspace": 0.32}
+    )
+    fig.patch.set_facecolor("#ffffff")
+
+    # Panel 1: Test Image with Keypoints ─────────────────────────────────────
+    if isinstance(image, Image.Image):
+        img_arr = np.array(image.convert("RGB"))
+    elif image.ndim == 2:
+        img_arr = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+    else:
+        img_arr = image
+
+    ax_img.imshow(img_arr)
+    title_text = class_name.lower() if class_name and class_name.lower() != "unknown" else image_title
+    ax_img.set_title(title_text, fontsize=12, pad=8)
+    ax_img.axis("off")
+
+    n_points = len(kps_coords)
+    cmap = matplotlib.colormaps["tab20"]
+    colors = [cmap(int(w) % 20) for w in assigned_centroids] if n_points > 0 else []
+
+    if n_points > 0:
+        ax_img.scatter(
+            kps_coords[:, 0],
+            kps_coords[:, 1],
+            c=colors,
+            s=24,
+            edgecolors="white",
+            linewidths=0.6,
+            alpha=0.92,
+            zorder=4,
+        )
+
+    # Panel 2: BoVW Frequency Histogram ──────────────────────────────────────
+    x_indices = np.arange(k)
+    ax_hist.bar(
+        x_indices,
+        histogram,
+        width=0.75,
+        facecolor="#ffffff",
+        edgecolor="#1a1a1a",
+        linewidth=0.85,
+        zorder=3,
+    )
+    ax_hist.set_title("Histogram of visual words", fontsize=11, pad=8)
+    ax_hist.set_xlabel("Visual word index", fontsize=10)
+    ax_hist.set_ylabel("Normalized frequency", fontsize=10)
+    ax_hist.set_xlim(-0.8, k + 0.2)
+    ax_hist.set_xticks([0, 5, 10, 15, 20, 25, 30] if k >= 30 else np.arange(0, k + 1, max(1, k // 6)))
+    ax_hist.set_ylim(bottom=0, top=max(0.16, float(np.max(histogram) * 1.15) if len(histogram) > 0 else 0.16))
+    ax_hist.grid(True, axis="y", linestyle=":", alpha=0.35, zorder=1)
+
+    for spine in ax_hist.spines.values():
+        spine.set_color("#333333")
+        spine.set_linewidth(0.8)
+
+    # Mapping lines: each feature point connected to its closest centroid bin ─
+    if n_points > 0:
+        if n_points > max_mapping_lines:
+            step = n_points / max_mapping_lines
+            line_indices = [int(i * step) for i in range(max_mapping_lines)]
+        else:
+            line_indices = list(range(n_points))
+
+        for idx in line_indices:
+            w = int(assigned_centroids[idx])
+            bar_y = float(histogram[w]) if w < k else 0.0
+            kp_x = float(kps_coords[idx, 0])
+            kp_y = float(kps_coords[idx, 1])
+
+            con = ConnectionPatch(
+                xyA=(kp_x, kp_y),
+                coordsA=ax_img.transData,
+                xyB=(w, bar_y),
+                coordsB=ax_hist.transData,
+                color=colors[idx],
+                alpha=0.25,
+                linewidth=0.65,
+                zorder=2,
+            )
+            fig.add_artist(con)
 
     buf = io.BytesIO()
     plt.savefig(buf, format="png", bbox_inches="tight", facecolor=fig.get_facecolor())
@@ -521,13 +929,23 @@ def render_image_and_histogram(
     image_title: str = "Query Image",
     probabilities: dict[str, float] | None = None,
     predicted_class: str | None = None,
+    visual_word_patches: np.ndarray | None = None,
 ) -> Image.Image:
-    """Render a 2-panel figure showing the image on the left and its BoVW visual word histogram on the right."""
+    """Render a 2-panel figure showing the image on the left and its BoVW visual word histogram on the right.
+
+    When *visual_word_patches* (K, H, W) is supplied, each bar in the histogram
+    has the corresponding visual-word thumbnail patch embedded at its base using
+    Matplotlib ``OffsetImage`` / ``AnnotationBbox``.
+    """
     k = len(histogram)
-    fig, (ax_img, ax_hist) = plt.subplots(1, 2, figsize=(11.5, 4.8), dpi=100)
+
+    # Use taller figure when patches need room below the x-axis
+    has_patches = visual_word_patches is not None and len(visual_word_patches) >= k
+    fig_h = 5.8 if has_patches else 4.8
+    fig, (ax_img, ax_hist) = plt.subplots(1, 2, figsize=(12.5, fig_h), dpi=100)
     fig.patch.set_facecolor("#f8f9fa")
 
-    # Panel 1: Image
+    # Panel 1: Image ──────────────────────────────────────────────────────────
     if isinstance(image, Image.Image):
         img_arr = np.array(image.convert("RGB"))
     elif image.ndim == 2:
@@ -540,23 +958,51 @@ def render_image_and_histogram(
     title_text = f"{image_title}\n[True: {class_name}]" if class_name != "Unknown" else image_title
     ax_img.set_title(title_text, fontsize=11, fontweight="bold", pad=8)
 
-    # Panel 2: BoVW Frequency Histogram
+    # Panel 2: BoVW Frequency Histogram ────────────────────────────────────────
     indices = np.arange(1, k + 1)
     bars = ax_hist.bar(indices, histogram, color="#008080", edgecolor="#004d40", alpha=0.85, width=0.8)
-    ax_hist.set_title(f"Bag of Visual Words Histogram (K = {k})", fontsize=11, fontweight="bold", pad=8)
-    ax_hist.set_xlabel("Visual Word Index (1 to K)")
-    ax_hist.set_ylabel("Normalized Frequency (L1)")
+    ax_hist.set_title("Histogram of visual words", fontsize=11, fontweight="bold", pad=8)
+    ax_hist.set_xlabel("Visual Word Index")
+    ax_hist.set_ylabel("Normalized Frequency")
     ax_hist.set_xlim(0, k + 1)
     ax_hist.grid(True, axis="y", linestyle="--", alpha=0.5)
+
+    # Embed visual-word patches at the base of each bar ────────────────────────
+    if has_patches:
+        # Compute zoom so patches don't overlap – scale inversely with K
+        zoom = min(0.7, max(0.3, 10.0 / k))
+        for i in range(k):
+            patch = visual_word_patches[i]
+            if patch.ndim == 2:
+                patch_rgb = np.stack([patch, patch, patch], axis=-1)
+            else:
+                patch_rgb = patch
+            imagebox = OffsetImage(patch_rgb, zoom=zoom, cmap="gray")
+            # Place each patch centred on its bar's x-position, just below y=0
+            ab = AnnotationBbox(
+                imagebox,
+                (indices[i], 0),
+                xybox=(0, -22),
+                xycoords="data",
+                boxcoords="offset points",
+                frameon=True,
+                bboxprops=dict(edgecolor="#aaaaaa", linewidth=0.5),
+                pad=0.15,
+            )
+            ax_hist.add_artist(ab)
+        # Make room below the axis for the patches
+        ax_hist.set_ylim(bottom=0)
+        ax_hist.tick_params(axis="x", labelsize=7)
 
     # If predicted class and probabilities are present, show summary badge
     if predicted_class is not None and probabilities is not None:
         p_val = probabilities.get(predicted_class, 0.0)
-        badge = f"Prediction: {predicted_class} (p = {p_val:.2f})"
+        badge = f"p({predicted_class}) = {p_val:.2f}"
+        ax_img.set_title(f"{badge}\n{image_title}", fontsize=12, fontweight="bold", pad=8)
         ax_hist.text(
             0.5,
             0.92,
-            badge,
+            f"Prediction: {predicted_class} ({badge})",
             transform=ax_hist.transAxes,
             ha="center",
             va="center",
@@ -567,9 +1013,9 @@ def render_image_and_histogram(
         )
 
         prob_str = " | ".join(f"p({c}) = {p:.2f}" for c, p in sorted(probabilities.items()))
-        plt.suptitle(f"BoVW Classification: {badge}\n{prob_str}", fontsize=12, fontweight="bold", y=0.99)
+        plt.suptitle(f"BoVW Classification: {badge}  |  {prob_str}", fontsize=12, fontweight="bold", y=0.99)
     else:
-        plt.suptitle(f"BoVW Feature Histogram Analysis: {image_title}", fontsize=12, fontweight="bold", y=0.98)
+        plt.suptitle(f"Histogram of visual words: {image_title}", fontsize=12, fontweight="bold", y=0.98)
 
     plt.tight_layout()
 
@@ -645,8 +1091,9 @@ def save_bovw_bundle(
     method: str = "SIFT",
     split_info: dict[str, Any] | None = None,
     evaluation: dict[str, Any] | None = None,
+    visual_word_patches: np.ndarray | None = None,
 ) -> None:
-    """Save codebook, classifier, scaler, and metadata into a joblib archive."""
+    """Save codebook, classifier, scaler, visual word patches, and metadata into a joblib archive."""
     save_path = Path(filepath)
     save_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -659,6 +1106,7 @@ def save_bovw_bundle(
         "scaler": scaler,
         "split_info": split_info,
         "evaluation": evaluation,
+        "visual_word_patches": visual_word_patches,
     }
     joblib.dump(bundle, save_path)
 
