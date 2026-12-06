@@ -114,7 +114,7 @@ python -m compileall forensics_app
 
 ## Tech stack
 
-Python · Tkinter · Pillow · NumPy · OpenCV · scikit-image · scikit-learn · TensorFlow · PyTorch · Ultralytics YOLO · Hugging Face Transformers · Matplotlib
+Python · Tkinter · Pillow · NumPy · OpenCV · scikit-image · scikit-learn · TensorFlow · PyTorch · Ultralytics YOLO · Hugging Face Transformers · Matplotlib...
 
 ## Project context
 
