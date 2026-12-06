@@ -31,7 +31,7 @@ This project documents a hands-on progression from image processing and visual f
 
 The repository also includes the exploratory notebooks [`image_classification_using_cnn.ipynb`](./image_classification_using_cnn.ipynb) and [`object_detection_with_YOLO.ipynb`](./object_detection_with_YOLO.ipynb).
 
-## Quick start
+## Quick start:
 
 ### Requirements
 
