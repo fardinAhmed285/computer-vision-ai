@@ -1,4 +1,4 @@
-# ForensicsAppl
+# ForensicsApp
 
 **An extensible computer vision workbench for exploring image analysis and modern AI models.**
 
